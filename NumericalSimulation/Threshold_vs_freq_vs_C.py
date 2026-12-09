@@ -60,7 +60,7 @@ def run_transient(v_in_amp, freq_hz, a_val, c_nF, cap_pos='up', num_periods=15):
 # =============================================================================
 if __name__ == "__main__":
     C_TEST_NF = 22.0
-    ALPHA_TEST = 0.086
+    ALPHA_TEST = 0.914
     V_IN_MAX = 7.0
     V_DIODE = 0.30
 
@@ -107,11 +107,11 @@ if __name__ == "__main__":
 
     ax3.axhline(gamma_ceiling, color='black', linestyle='--', linewidth=1, alpha=0.5)
     ax3.text(25, gamma_ceiling - 0.35, rf'Physical ceiling forced by $V_{{\mathrm{{in}}}} = {V_IN_MAX}\,\mathrm{{V}}$',
-             color='black', fontsize=9.5, va='top', ha='left')
+             color='black', fontsize=10.5, va='top', ha='left')
 
     ax3.set_xscale('log')
-    ax3.set_xlabel("Frequency (Hz)", fontsize=11)
-    ax3.set_ylabel(r"Effective Multiplier Factor $|\gamma|$", fontsize=11)
+    ax3.set_xlabel("Frequency (Hz)", fontsize=13)
+    ax3.set_ylabel(r"Effective Multiplier Factor $|\gamma|$", fontsize=13)
     ax3.set_ylim(0, gamma_ceiling * 1.25)
     ax3.legend(fontsize=9.5, loc='upper left', framealpha=0.9)
     ax3.grid(True, which="both", ls=':', alpha=0.6)

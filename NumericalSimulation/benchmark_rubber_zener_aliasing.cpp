@@ -125,8 +125,8 @@ inline double norm4(const double v[4]) {
 // =============================================================================
 inline void solve_ebers_moll(const double X_prev[4], double vin, double dt, 
                              const CircuitParams& p, bool use_adaa, double X_out[4]) {
-    double Rup = (1.0 - p.alpha) * 50.0e3 + 1.0e3;
-    double Rlow = p.alpha * 50.0e3 + 4.7e3;
+    double Rup = p.alpha * 50.0e3 + 1.0e3;
+    double Rlow = (1.0 - p.alpha) * 50.0e3 + 4.7e3;
     double Rs = p.Rin + p.Rk + p.Rd;
 
     for (int i = 0; i < 4; ++i) X_out[i] = X_prev[i];
@@ -366,8 +366,8 @@ public:
     }
 
     inline double process_core(double vin, double dt) {
-        double Rup = (1.0 - params.alpha) * 50.0e3 + 1.0e3;
-        double Rlow = params.alpha * 50.0e3 + 4.7e3;
+        double Rup = params.alpha * 50.0e3 + 1.0e3;
+        double Rlow = (1.0 - params.alpha) * 50.0e3 + 4.7e3;
         double vout = 0.0;
 
         if (vin >= 0.0) {

@@ -3,15 +3,15 @@
 
 """
 ===============================================================================
-RUBBER ZENER CORE ENGINE - UNIFIED SPICE & EBERS-MOLL SOLVER API
+RUBBER ZENER CORE ENGINE - UNIFIED SPICE & EBERS-MOLL SOLVER API (CORRECTED)
 ===============================================================================
 Authors: Dominique Guichaoua & Matthieu Loumaigne
 Date: 2026
 
 Unified modeling library providing:
-  1. Automated PySpice netlist generation and simulation (DC and Transient)
+  1. Automated PySpice netlist generation with exact Schottky node isolation
   2. 4D / 8D Implicit Newton-Raphson ODE solver (Backward Euler)
-  3. Real-time oversampling (OVS) and First-Order ADAA options
+  3. Real-time oversampling (OVS: 'scipy' zero-phase or 'hb41' 41-tap FIR)
   4. Exact cross-coupled non-linear capacitor discharge (8D mode for edge cases)
   5. Backtracking Line Search option for extreme parameter configurations
   6. Signal processing and harmonic analysis utilities
@@ -66,8 +66,8 @@ CONSTANTS = {
 
 def get_pot_resistances(alpha, R_pot=CONSTANTS['R_pot'], R_T1=CONSTANTS['R_T1'], R_T2=CONSTANTS['R_T2']):
     """Returns (R_up, R_low) based on potentiometer wiper alpha in [0, 1]."""
-    R_up = (1.0 - alpha) * R_pot + R_T1
-    R_low = alpha * R_pot + R_T2
+    R_up = alpha * R_pot + R_T1
+    R_low = (1.0 - alpha) * R_pot + R_T2
     return R_up, R_low
 
 def compute_gamma(alpha, C_F=0.0, freq_hz=1000.0, mode='up', R_pot=CONSTANTS['R_pot'], R_T1=CONSTANTS['R_T1'], R_T2=CONSTANTS['R_T2']):
@@ -84,25 +84,24 @@ def compute_gamma(alpha, C_F=0.0, freq_hz=1000.0, mode='up', R_pot=CONSTANTS['R_
 # =============================================================================
 # 3. PYSPICE SUB-CIRCUITS & TRANSIENT/DC ENGINES
 # =============================================================================
-class RubberZenerSubcircuit(SubCircuitFactory):
-    """Encapsulates a full one-way Rubber Zener branch with diode and knee resistor."""
+class RubberZenerCore(SubCircuitFactory):
+    """
+    Core active dipoles: Rp + Rup + Rlow + BJT + C_freq.
+    Diode and Rk are intentionally external to ensure precise topological 
+    isolation at node_out for both UP and DOWN branches.
+    """
     NODES = ('pos', 'neg')
-    def __init__(self, name, alpha=0.5, r_k=0.0, r_p=0.0, c_val=0.0, cap_pos='up'):
+    def __init__(self, name, r_up, r_low, r_p, c_val=0.0, cap_pos='up'):
         self.NAME = name
         super().__init__()
         
-        R_up, R_low = get_pot_resistances(alpha)
-        
-        self.Diode('D', 'pos', 'node_d', model='BAT54')
-        self.R('Rk', 'node_d', 'node_vn', max(float(r_k), 1e-3)@u_Ohm)
-        self.R('Rp', 'node_vn', 'node_coll', max(float(r_p), 1e-3)@u_Ohm)
-        
-        self.R('Rup', 'node_vn', 'node_ctrl', float(R_up)@u_Ohm)
-        self.R('Rlow', 'node_ctrl', 'neg', float(R_low)@u_Ohm)
+        self.R('Rp', 'pos', 'node_coll', max(float(r_p), 1e-3)@u_Ohm)
+        self.R('Rup', 'pos', 'node_ctrl', float(r_up)@u_Ohm)
+        self.R('Rlow', 'node_ctrl', 'neg', float(r_low)@u_Ohm)
         
         if float(c_val) > 0.0:
             if cap_pos == 'up':
-                self.C('C', 'node_vn', 'node_cap', float(c_val)@u_F)
+                self.C('C', 'pos', 'node_cap', float(c_val)@u_F)
                 self.R('esr', 'node_cap', 'node_ctrl', 1@u_mOhm)
             else:
                 self.C('C', 'node_ctrl', 'node_cap', float(c_val)@u_F)
@@ -112,7 +111,11 @@ class RubberZenerSubcircuit(SubCircuitFactory):
 
 def _build_pyspice_circuit(alpha_up, r_k_up, r_p_up, c_up, pos_up,
                            alpha_dn, r_k_dn, r_p_dn, c_dn, pos_dn, R_in=CONSTANTS['R_in']):
-    """Constructs the standard antiparallel back-to-back circuit."""
+    """
+    Constructs the physically exact antiparallel netlist.
+    Schottky diodes are connected directly to node_out to guarantee that 
+    the inactive branch is physically decoupled from reverse signal swings.
+    """
     circuit = Circuit('Rubber Zener Antiparallel Shunt Clipper')
     
     circuit.model('BC550', 'npn', IS=7.049e-15, BF=493.2, VAF=23.89, IKF=0.1542,
@@ -121,15 +124,21 @@ def _build_pyspice_circuit(alpha_up, r_k_up, r_p_up, c_up, pos_up,
     
     circuit.R('in', 'node_in', 'node_out', float(R_in)@u_Ohm)
     
-    # UP Branch (Positive clipping)
-    circuit.subcircuit(RubberZenerSubcircuit('rz_up', alpha=alpha_up, r_k=r_k_up, 
-                                            r_p=r_p_up, c_val=c_up, cap_pos=pos_up))
-    circuit.X('UP', 'rz_up', 'node_out', circuit.gnd)
+    R_up_U, R_low_U = get_pot_resistances(alpha_up)
+    R_up_D, R_low_D = get_pot_resistances(alpha_dn)
+
+    # --- UP BRANCH (Conducts when node_out > 0) ---
+    circuit.Diode('D_UP', 'node_out', 'node_up_d', model='BAT54')
+    circuit.R('Rk_UP', 'node_up_d', 'node_up_rz', max(float(r_k_up), 1e-3)@u_Ohm)
+    circuit.subcircuit(RubberZenerCore('rz_up', r_up=R_up_U, r_low=R_low_U, r_p=r_p_up, c_val=c_up, cap_pos=pos_up))
+    circuit.X('UP', 'rz_up', 'node_up_rz', circuit.gnd)
     
-    # DN Branch (Negative clipping)
-    circuit.subcircuit(RubberZenerSubcircuit('rz_dn', alpha=alpha_dn, r_k=r_k_dn, 
-                                            r_p=r_p_dn, c_val=c_dn, cap_pos=pos_dn))
-    circuit.X('DN', 'rz_dn', circuit.gnd, 'node_out')
+    # --- DOWN BRANCH (Conducts when node_out < 0) ---
+    # Diode D_DN has cathode at node_out: reverse biased when node_out > 0, isolating rz_dn completely!
+    circuit.subcircuit(RubberZenerCore('rz_dn', r_up=R_up_D, r_low=R_low_D, r_p=r_p_dn, c_val=c_dn, cap_pos=pos_dn))
+    circuit.X('DN', 'rz_dn', circuit.gnd, 'node_dn_rz')
+    circuit.R('Rk_DN', 'node_dn_rz', 'node_dn_d', max(float(r_k_dn), 1e-3)@u_Ohm)
+    circuit.Diode('D_DN', 'node_dn_d', 'node_out', model='BAT54')
     
     return circuit
 
@@ -179,7 +188,70 @@ def simulate_spice_transient(v_in_peak=10.0, freq_hz=150.0, num_periods=3.0,
     return np.array(res.time), np.array(res.node_in), np.array(res.node_out)
 
 # =============================================================================
-# 4. NUMERICAL EBERS-MOLL ODE SOLVER (WITH ADAA, OVS & BACKTRACKING)
+# 4. MULTIRATE HALF-BAND POLYPHASE FILTER UTILITIES (C++ 41-TAP MATCH)
+# =============================================================================
+def design_halfband_bh(num_taps=41):
+    """Designs a symmetric Blackman-Harris windowed half-band FIR (num_taps = 4K + 1)."""
+    if (num_taps - 1) % 4 != 0:
+        raise ValueError("num_taps must be of the form 4*K + 1 (e.g., 41, 81, 121).")
+    order = num_taps - 1
+    half = order // 2
+    num_coeffs = half // 2
+
+    raw = np.zeros(num_coeffs)
+    for i in range(num_coeffs):
+        k = 2 * i + 1
+        n = half - k
+        theta = 2.0 * np.pi * n / order
+        w = (0.35875 - 0.48829 * np.cos(theta)
+                     + 0.14128 * np.cos(2.0 * theta)
+                     - 0.01168 * np.cos(3.0 * theta))
+        sinc = np.sin(0.5 * np.pi * k) / (np.pi * k)
+        raw[i] = sinc * w
+
+    c = raw * (0.25 / np.sum(raw))
+    h = np.zeros(num_taps)
+    h[half] = 0.5
+    for i in range(num_coeffs):
+        k = 2 * i + 1
+        h[half - k] = c[i]
+        h[half + k] = c[i]
+    return h
+
+def design_halfband_41():
+    """Returns the exact 41-tap Blackman-Harris half-band FIR used in the C++ engine."""
+    return design_halfband_bh(41)
+
+_HB41_TAPS = design_halfband_41()
+
+def upsample_hb41(x):
+    """2x polyphase half-band upsampling stage matching C++ HalfBandFilter::upsample."""
+    up = np.zeros(2 * len(x), dtype=float)
+    up[0::2] = x
+    return signal.lfilter(2.0 * _HB41_TAPS, 1.0, up)
+
+def downsample_hb41(x):
+    """2x polyphase half-band decimation stage matching C++ HalfBandFilter::downsample."""
+    return signal.lfilter(_HB41_TAPS, 1.0, x)[0::2]
+
+def decimate_reference_hb41(x_oversampled, ovs):
+    """
+    Decimates an oversampled reference signal (e.g., SPICE sampled at Fs * ovs)
+    down to 1x using the identical 41-tap half-band cascade, returning
+    (decimated_signal, downsampling_delay_in_1x_samples).
+    """
+    if ovs == 1:
+        return x_oversampled, 0.0
+    if ovs not in (2, 4, 8):
+        raise ValueError("hb41 cascade supports ovs in {1, 2, 4, 8}.")
+    sig = x_oversampled
+    for _ in range(int(np.log2(ovs))):
+        sig = downsample_hb41(sig)
+    delay_down = {2: 10.0, 4: 15.0, 8: 17.5}[ovs]
+    return sig, delay_down
+
+# =============================================================================
+# 5. NUMERICAL EBERS-MOLL ODE SOLVER (WITH ADAA, OVS & BACKTRACKING)
 # =============================================================================
 def _adaa_exp(v, vp, Vt):
     """First-order Antiderivative Antialiasing (ADAA) evaluation of exp(v/Vt)."""
@@ -200,11 +272,10 @@ def _adaa_exp(v, vp, Vt):
     return E, dE_dx / Vt
 
 def solve_ebers_moll_step(X_prev, vin, dt, C, R_up, R_low, R_p, R_s, 
-                             cap_pos='up', use_adaa=False, line_search=False):
+                          cap_pos='up', use_adaa=False, line_search=False):
     """
     Solves one discrete Backward Euler step of the 4D implicit system:
     X = [V_up, V_be, V_bc, V_d]^T
-    Optional Backtracking Line Search guarantees convergence across steep cliffs.
     """
     Vt = CONSTANTS['Vt']
     Is = CONSTANTS['Is']
@@ -254,19 +325,17 @@ def solve_ebers_moll_step(X_prev, vin, dt, C, R_up, R_low, R_p, R_s,
                 df2_dvup = C / dt + 1.0 / R_up
                 df2_dvbe = -1.0 / R_low - dib_dvbe
                 df2_dvbc = -dib_dvbc
-                df2_dvd  = 0.0
             else:
                 f2 = C * (Vbe - X_prev[1]) / dt + Vbe / R_low + ib - Vup / R_up
                 df2_dvup = -1.0 / R_up
                 df2_dvbe = C / dt + 1.0 / R_low + dib_dvbe
                 df2_dvbc = dib_dvbc
-                df2_dvd  = 0.0
         else:
             f2 = -Vbe / R_low - ib + Vup / R_up
             df2_dvup = 1.0 / R_up
             df2_dvbe = -1.0 / R_low - dib_dvbe
             df2_dvbc = -dib_dvbc
-            df2_dvd  = 0.0
+        df2_dvd  = 0.0
             
         # F3: Total Current Conservation
         if cap_pos == 'up':
@@ -274,13 +343,12 @@ def solve_ebers_moll_step(X_prev, vin, dt, C, R_up, R_low, R_p, R_s,
             df3_dvup = 0.0
             df3_dvbe = -dic_dvbe - dib_dvbe - 1.0 / R_low
             df3_dvbc = -dic_dvbc - dib_dvbc
-            df3_dvd  = diD_dvd
         else:
             f3 = iD - ic - Vup / R_up
             df3_dvup = -1.0 / R_up
             df3_dvbe = -dic_dvbe
             df3_dvbc = -dic_dvbc
-            df3_dvd  = diD_dvd
+        df3_dvd  = diD_dvd
             
         # F4: Global Input KVL
         f4 = vin - R_s * iD - Vd - Vup - Vbe
@@ -303,7 +371,6 @@ def solve_ebers_moll_step(X_prev, vin, dt, C, R_up, R_low, R_p, R_s,
             dX = F * 0.01
 
         if line_search:
-            # Backtracking Line Search to ensure energy-norm reduction
             norm_F = np.linalg.norm(F)
             alpha_ls = 1.0
             for _ls in range(5):
@@ -399,15 +466,15 @@ def simulate_ode_transient(Vin, Fs,
                            alpha_up=0.5, r_k_up=0.0, r_p_up=0.0, c_up=0.0, pos_up='up',
                            alpha_dn=None, r_k_dn=None, r_p_dn=None, c_dn=None, pos_dn=None,
                            R_in=CONSTANTS['R_in'], ovs=1, use_adaa=False,
-                           exact_cross_discharge=False, line_search=False):
+                           exact_cross_discharge=False, line_search=False,
+                           filter_type='scipy'):
     """
     Dynamic transient solver for continuous/discrete audio waveforms.
-    Supports:
-      - Arbitrary oversampling (ovs >= 1)
-      - First-Order ADAA (use_adaa=True)
-      - Fast decoupled 4D mode (exact_cross_discharge=False, default)
-      - Full exact 8D cross-coupled non-linear discharge mode (exact_cross_discharge=True)
-      - Backtracking line search (line_search=True)
+    
+    Parameters:
+      - filter_type: 'scipy' (default zero-phase polyphase resampler) or
+                     'hb41'  (41-tap Blackman-Harris half-band FIR cascade
+                              matching C++ HalfBandFilter, group-delay aligned)
     """
     if alpha_dn is None: alpha_dn = alpha_up
     if r_k_dn is None:   r_k_dn = r_k_up
@@ -422,8 +489,19 @@ def simulate_ode_transient(Vin, Fs,
     R_s_D = R_in + r_k_dn + CONSTANTS['Rd']
     
     # 1. Multirate Upsampling
+    rt_delay = 0
     if ovs > 1:
-        Vin_proc = signal.resample_poly(Vin, ovs, 1)
+        if filter_type == 'scipy':
+            Vin_proc = signal.resample_poly(Vin, ovs, 1)
+        elif filter_type == 'hb41':
+            if ovs not in (2, 4, 8):
+                raise ValueError("filter_type='hb41' supports ovs in {1, 2, 4, 8}.")
+            rt_delay = {2: 20, 4: 30, 8: 35}[ovs]
+            Vin_proc = np.pad(Vin, (0, rt_delay), mode='edge')
+            for _ in range(int(np.log2(ovs))):
+                Vin_proc = upsample_hb41(Vin_proc)
+        else:
+            raise ValueError(f"Unknown filter_type '{filter_type}'. Use 'scipy' or 'hb41'.")
     else:
         Vin_proc = Vin
         
@@ -450,16 +528,21 @@ def simulate_ode_transient(Vin, Fs,
             
             # Inactive DN Branch handling
             if exact_cross_discharge:
-                # Exact 8D: Drain capacitor actively through reverse output voltage
+                # 8D Exact: non-linear drainage under inverse output voltage
                 X_dn = solve_ebers_moll_step(
                     X_dn, -vout_sample, dt, c_dn, R_up_D, R_low_D, r_p_dn, R_s_D,
                     cap_pos=pos_dn, use_adaa=use_adaa, line_search=line_search
                 )
             else:
-                # Fast 4D: Autonomous linear discharge through bridge
+                # 4D Fast decoupled: autonomous linear RC decay
                 if c_dn > 0.0:
                     R_bleed = R_up_D if pos_dn == 'up' else R_low_D
-                    X_dn[0 if pos_dn == 'up' else 1] *= np.exp(-dt / (R_bleed * c_dn))
+                    state_idx = 0 if pos_dn == 'up' else 1
+                    X_dn[state_idx] *= np.exp(-dt / (R_bleed * c_dn))
+                    # The non-capacitive algebraic resistor carries zero current
+                    X_dn[1 if pos_dn == 'up' else 0] = 0.0
+                else:
+                    X_dn[0] = X_dn[1] = 0.0
                 X_dn[2:] = 0.0
             
         else:
@@ -479,32 +562,42 @@ def simulate_ode_transient(Vin, Fs,
             
             # Inactive UP Branch handling
             if exact_cross_discharge:
-                # Exact 8D: Drain capacitor actively through reverse output voltage
+                # 8D Exact: non-linear drainage under inverse output voltage
                 X_up = solve_ebers_moll_step(
                     X_up, vout_sample, dt, c_up, R_up_U, R_low_U, r_p_up, R_s_U,
                     cap_pos=pos_up, use_adaa=use_adaa, line_search=line_search
                 )
             else:
-                # Fast 4D: Autonomous linear discharge
+                # 4D Fast decoupled: autonomous linear RC decay
                 if c_up > 0.0:
                     R_bleed = R_up_U if pos_up == 'up' else R_low_U
-                    X_up[0 if pos_up == 'up' else 1] *= np.exp(-dt / (R_bleed * c_up))
+                    state_idx = 0 if pos_up == 'up' else 1
+                    X_up[state_idx] *= np.exp(-dt / (R_bleed * c_up))
+                    X_up[1 if pos_up == 'up' else 0] = 0.0
+                else:
+                    X_up[0] = X_up[1] = 0.0
                 X_up[2:] = 0.0
             
     # 2. Multirate Downsampling
     if ovs > 1:
-        V_out = signal.resample_poly(V_out_proc, 1, ovs)
-        if len(V_out) > len(Vin):
-            V_out = V_out[:len(Vin)]
-        elif len(V_out) < len(Vin):
-            V_out = np.pad(V_out, (0, len(Vin) - len(V_out)), 'edge')
+        if filter_type == 'scipy':
+            V_out = signal.resample_poly(V_out_proc, 1, ovs)
+            if len(V_out) > len(Vin):
+                V_out = V_out[:len(Vin)]
+            elif len(V_out) < len(Vin):
+                V_out = np.pad(V_out, (0, len(Vin) - len(V_out)), 'edge')
+        else:  # 'hb41'
+            sig_dn = V_out_proc
+            for _ in range(int(np.log2(ovs))):
+                sig_dn = downsample_hb41(sig_dn)
+            V_out = sig_dn[rt_delay : rt_delay + len(Vin)]
     else:
         V_out = V_out_proc
         
     return V_out
 
 # =============================================================================
-# 5. SIGNAL PROCESSING & HARMONIC UTILITIES
+# 6. SIGNAL PROCESSING & HARMONIC UTILITIES
 # =============================================================================
 def extract_steady_state(t, v, freq_hz, num_periods=5, n_pts=2048):
     """Interpolates the last N cycles onto a strictly uniform grid for leak-free FFT."""

@@ -91,7 +91,7 @@ def calculate_thd(t, v, freq_hz, num_periods=4):
 # =============================================================================
 if __name__ == "__main__":
     FREQ = 1000.0
-    ALPHA_TEST = 0.30
+    ALPHA_TEST = 0.70
 
     # Balayage logarithmique de l'amplitude d'entrée (de 0,1 V à 7,0 V crête)
     v_in_sweep = np.logspace(-1.0, np.log10(7.0), 60)

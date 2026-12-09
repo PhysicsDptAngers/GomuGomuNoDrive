@@ -8,7 +8,7 @@ RUBBER ZENER DIODE - DC STATIC CHARACTERIZATION & AC MAPPING
 Authors: Dominique Guichaoua & Matthieu Loumaigne
 Date: 2026
 
-Generates the 3-column composite figure (Mode 1, Mode 2, Mode 3) comparing 
+Generates the 3-column composite figure (Regime A, Regime B, Regime C) comparing
 the reference simulation against the continuous Ebers-Moll nodal model.
 Allows selecting the reference simulation engine: SPICE or discrete ODE solver.
 ===============================================================================
@@ -35,6 +35,8 @@ from rubber_zener_core import (
 ENGINE = 'SPICE'     # 'SPICE' ou 'ODE'
 OVS = 2              # Facteur OVS (si ENGINE='ODE')
 USE_ADAA = False     # ADAA d'ordre 1 (si ENGINE='ODE')
+
+#plt.rcParams['axes.labelsize'] = 15
 
 # =============================================================================
 # MODÈLE ANALYTIQUE CONTINU EBERS-MOLL (NODAL DC)
@@ -128,8 +130,8 @@ def perform_fit(v_ref, i_ref, alpha, r_k, r_p):
 # =============================================================================
 # EXÉCUTION DU TRACÉ
 # =============================================================================
-def plot_mode_column(ax_main, ax_res, ax_tr, letter, title, param_list, param_name,
-                     a_vals, rk_vals, rp_vals, file_handle):
+def plot_regime_column(ax_main, ax_res, ax_tr, letter, title, param_list, param_name,
+                       a_vals, rk_vals, rp_vals, file_handle):
     colors = ["darkblue", "crimson", "forestgreen"]
     y_max_limit = None
     x_max_plot = 0.0
@@ -205,27 +207,26 @@ def plot_mode_column(ax_main, ax_res, ax_tr, letter, title, param_list, param_na
             )
 
             ax_tr.plot(t_tr * 1000.0, v_in_tr, "k:", alpha=0.6, label=r"$V_{\mathrm{in}}$")
-            ax_tr.plot(t_tr * 1000.0, v_out_tr, color=colors[i], lw=2.4, alpha=0.5, label=f"{ENGINE} ($V_{{\mathrm{{out}}}}$)")
+            ax_tr.plot(t_tr * 1000.0, v_out_tr, color=colors[i], lw=2.4, alpha=0.5, label=rf"{ENGINE} ($V_{{\mathrm{{out}}}}$)")
             ax_tr.plot(t_tr * 1000.0, v_out_analytical, color=colors[i], ls="--", lw=1.4, label="Mapped Model")
 
-            ax_tr.set_title(f"AC Validation (({letter}) {title} | {param_name}={val})", fontsize=7.5)
-            ax_tr.set_xlabel("Time (ms)", fontsize=7.5)
-            ax_tr.set_ylabel("Amplitude (V)", fontsize=7.5)
+            ax_tr.set_xlabel("Time (ms)", fontsize=11)
+            ax_tr.set_ylabel("Amplitude (V)", fontsize=11)
             ax_tr.legend(fontsize=6.5, loc="upper right", framealpha=0.9)
             ax_tr.grid(True, ls=":", alpha=0.5)
             ax_tr.set_xlim(0.0, 2.0)
             ax_tr.set_ylim(-11.0, 11.0)
 
-    ax_main.set_title(f"({letter}) {title}", fontsize=8.5, fontweight="bold", pad=5)
-    ax_main.set_ylabel(r"Current $I_{\mathrm{in}}$ (mA)", fontsize=7.5)
+    ax_main.set_title(f"({letter}) {title}", fontsize=10, fontweight="bold", pad=5)
+    ax_main.set_ylabel(r"Current $I_{\mathrm{in}}$ (mA)", fontsize=11)
     ax_main.legend(fontsize=6.5, loc="upper left", framealpha=0.9)
     ax_main.grid(True, ls=":", alpha=0.5)
     ax_main.set_xlim(0.0, x_max_plot)
     if y_max_limit:
         ax_main.set_ylim(0.0, y_max_limit)
 
-    ax_res.set_ylabel("Error (mA)", fontsize=7.5)
-    ax_res.set_xlabel(r"Output Voltage $V_{\mathrm{out}}$ (V)", fontsize=7.5)
+    ax_res.set_ylabel("Error (mA)", fontsize=11)
+    ax_res.set_xlabel(r"Output Voltage $V_{\mathrm{out}}$ (V)", fontsize=11)
     ax_res.axhline(0, color="black", lw=0.8, ls="--")
     ax_res.legend(fontsize=6.5, loc="lower right", framealpha=0.9)
     ax_res.grid(True, ls=":", alpha=0.5)
@@ -233,16 +234,16 @@ def plot_mode_column(ax_main, ax_res, ax_tr, letter, title, param_list, param_na
 if __name__ == "__main__":
     print(f"Executing DC Static Characterization using ENGINE = '{ENGINE}' (OVS={OVS}, ADAA={USE_ADAA})...")
 
-    modes_configs = [
-        {"letter": "A", "title": r"Mode 1: Threshold Scaling ($\gamma$ translation)",
-         "param_name": "Pot", "param_list": ["Min", "Mid", "Max"],
-         "a_vals": [0.05, 0.3, 0.8], "rk_vals": [0.0, 0.0, 0.0], "rp_vals": [0.0, 0.0, 0.0]},
-        {"letter": "B", "title": r"Mode 2: Soft-Knee Transition ($R_{k}$ compression)",
-         "param_name": r"$R_k$", "param_list": [r"0 $\Omega$", r"1 k$\Omega$", r"10 k$\Omega$"],
-         "a_vals": [0.3, 0.3, 0.3], "rk_vals": [0.0, 1000.0, 10000.0], "rp_vals": [0.0, 0.0, 0.0]},
-        {"letter": "C", "title": r"Mode 3: Hard Saturation Ceiling ($R_{p}$ pinch-off)",
-         "param_name": r"$R_p$", "param_list": [r"5 k$\Omega$", r"10 k$\Omega$", r"15 k$\Omega$"],
-         "a_vals": [0.25, 0.25, 0.25], "rk_vals": [0.0, 0.0, 0.0], "rp_vals": [5000.0, 10000.0, 15000.0]},
+    regimes_configs = [
+        {"letter": "A", "title": r"Regime A: Threshold Scaling ($\gamma$ translation)",
+         "param_name": "Pot", "param_list": ["Max", "Mid", "Min"],
+         "a_vals": [0.95, 0.70, 0.20], "rk_vals": [0.0, 0.0, 0.0], "rp_vals": [0.0, 0.0, 0.0]},
+        {"letter": "B", "title": r"Regime B: Soft-Knee Transition ($R_{K}$ compression)",
+         "param_name": r"$R_K$", "param_list": [r"0 $\Omega$", r"1 k$\Omega$", r"10 k$\Omega$"],
+         "a_vals": [0.70, 0.70, 0.70], "rk_vals": [0.0, 1000.0, 10000.0], "rp_vals": [0.0, 0.0, 0.0]},
+        {"letter": "C", "title": r"Regime C: Collector Current Plateau ($R_{P}$ plateau)",
+         "param_name": r"$R_P$", "param_list": [r"5 k$\Omega$", r"10 k$\Omega$", r"15 k$\Omega$"],
+         "a_vals": [0.75, 0.75, 0.75], "rk_vals": [0.0, 0.0, 0.0], "rp_vals": [5000.0, 10000.0, 15000.0]},
     ]
 
     fig = plt.figure(figsize=(15.5, 8.0))
@@ -250,18 +251,19 @@ if __name__ == "__main__":
                                    left=0.06, right=0.98, top=0.95, bottom=0.07)
 
     with open("fit_results.txt", "w") as f_out:
-        for col, m in enumerate(modes_configs):
+        for col, m in enumerate(regimes_configs):
             gs_upper = outer_grid[0, col].subgridspec(2, 1, height_ratios=[3.0, 1.0], hspace=0.08)
             ax_main = fig.add_subplot(gs_upper[0])
             ax_res = fig.add_subplot(gs_upper[1], sharex=ax_main)
             ax_tr = fig.add_subplot(outer_grid[1, col])
             ax_main.tick_params(labelbottom=False)
 
-            plot_mode_column(ax_main, ax_res, ax_tr, m["letter"], m["title"],
-                             m["param_list"], m["param_name"], m["a_vals"],
-                             m["rk_vals"], m["rp_vals"], f_out)
+            plot_regime_column(ax_main, ax_res, ax_tr, m["letter"], m["title"],
+                               m["param_list"], m["param_name"], m["a_vals"],
+                               m["rk_vals"], m["rp_vals"], f_out)
 
     fig.savefig("rubber_zener_dc_ac_composite.png", dpi=300)
     fig.savefig("rubber_zener_dc_ac_composite.pdf", bbox_inches="tight")
     print("[OK] Saved 'rubber_zener_dc_ac_composite.png' & '.pdf'")
     plt.show()
+

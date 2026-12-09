@@ -1,199 +1,253 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-Created on Wed Sep 23 11:31:42 2026
-
-@author: matth
-"""
-
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 
 """
 ===============================================================================
-RUBBER ZENER DIODE - MULTIPROCESSING MONTE CARLO VALIDATION ENGINE
+RUBBER ZENER DIODE - PARAMETRIC MONTE CARLO ENGINE (LOG-FREQ & DUAL REGIME)
 ===============================================================================
 Authors: Dominique Guichaoua & Matthieu Loumaigne
 Date: 2026
 
-Executes parallel Monte Carlo sweeps validating the numerical Ebers-Moll ODE twin
+Parametric multiprocessing validation engine comparing the discrete ODE twin
 against golden-reference PySpice simulations.
-Fully powered by the unified rubber_zener_core engine.
+
+Supported Evaluation Regimes:
+  - 'attack': Evaluates initial attack transient over the first N cycles 
+    starting from t = 0 (identical to CircuitSimulation GUI).
+  - 'steady_state': Enforces dynamic settling of at least max(N cycles, 150 ms)
+    to ensure full absorption of envelope sag before evaluating steady state.
+
+Capacitive Regimes:
+  - 'zero': C = 0 (Memoryless)
+  - 'single' / 'reactive': C != 0 (Reactive Dynamic on active half-wave)
+
+Frequency sampling follows a strictly log-uniform distribution over [40, 2500] Hz.
 ===============================================================================
 """
 
-import os
 import sys
+import time
 import numpy as np
 import concurrent.futures
 import warnings
 warnings.filterwarnings("ignore")
 
-# Import de l'API unifiée
+# Import unified simulation core
 from rubber_zener_core import (
     simulate_spice_transient,
     simulate_ode_transient,
     CONSTANTS
 )
 
-# =============================================================================
-# CONFIGURATION GLOBALE DU BENCHMARK MONTE CARLO
-# =============================================================================
-N_TESTS = 5000                  # Nombre de tirages aléatoires
-TEST_MEMORYLESS = False          # True : régime statique C=0 | False : régime dynamique C in [1, 220] nF
-OVS_FACTOR = 2                  # Facteur de sur-échantillonnage de l'ODE (1, 2, 4, 8)
-USE_ADAA = False                # False : oversampling standard | True : ADAA d'ordre 1
-EXACT_CROSS_DISCHARGE = False   # False : solveur 4D découplé (temps réel) | True : solveur 8D complet
-LINE_SEARCH = True              # Backtracking Line Search pour sécuriser les points extrêmes
-
-FS_INTERNAL = 48000 * 1         # Fréquence d'échantillonnage de référence (96 kHz)
-SIM_TIME = 0.01                 # Durée totale de chaque simulation (10 ms)
-STEADY_STATE_START_MS = 1.0     # Fenêtre initiale ignorée (suppression des transitoires/ringing)
-
-NUM_WORKERS = max(1, 4)         # Processus parallèles (threads CPU)
-V_IN_MIN = 1.0                  # Amplitude crête minimale (V)
-V_IN_MAX = 7.0                  # Amplitude crête maximale (V)
-OUTPUT_FILE = "monte_carlo_results.txt"
-
-# =============================================================================
-# MÉTRIQUE DE DISCORDANCE NRMSE
-# =============================================================================
 def compute_nrmse(y_ref, y_test):
-    """Calcule le Normalized Root Mean Square Error (%) entre référence et modèle."""
+    """
+    Computes the Normalized Root Mean Square Error (NRMSE in %) 
+    between reference and estimated waveforms.
+    """
     rmse = np.sqrt(np.mean((y_ref - y_test)**2))
     std_ref = np.std(y_ref)
     if std_ref < 1e-6:
         return 0.0
     return (rmse / std_ref) * 100.0
 
-# =============================================================================
-# TÂCHE UNITAIRE DU WORKER PARALLÈLE
-# =============================================================================
-def simulate_worker(test_id):
-    # Tirages aléatoires des composants passifs et positions
+def _simulate_worker(args):
+    """
+    Unit simulation task executed across parallel worker processes.
+    Generates random physical parameters and evaluates NRMSE.
+    """
+    test_id, cfg = args
+
+    # 1. Randomization of potentiometer bridge resistors
     alpha_up = np.random.uniform(0.0, 1.0)
-    R_k_up   = np.random.uniform(0.0, 10.0)      # en kOhm
-    R_p_up   = np.random.uniform(1.0, 5000.0)    # en Ohm
+    R_k_up   = np.random.uniform(0.0, 10.0)      # Knee resistor (kOhm)
+    R_p_up   = np.random.uniform(1.0, 5000.0)    # Saturation plateau resistor (Ohm)
     
     alpha_dn = np.random.uniform(0.0, 1.0)
-    R_k_dn   = np.random.uniform(0.0, 10.0)      # en kOhm
-    R_p_dn   = np.random.uniform(1.0, 5000.0)    # en Ohm
+    R_k_dn   = np.random.uniform(0.0, 10.0)      # Knee resistor (kOhm)
+    R_p_dn   = np.random.uniform(1.0, 5000.0)    # Saturation plateau resistor (Ohm)
     
     pos_up   = np.random.choice(['up', 'down'])
     pos_dn   = np.random.choice(['up', 'down'])
     
-    if TEST_MEMORYLESS:
-        C_up = 0.0
-        C_dn = 0.0
-    else:
-        C_up = np.random.uniform(1.0, 220.0)    # en nF
+    # 2. Capacitive coupling configuration (Memoryless vs Reactive Dynamic)
+    c_mode = cfg.get('c_mode', 'single')
+    if c_mode in ['zero', 'memoryless']:
+        C_up, C_dn = 0.0, 0.0
+    elif c_mode in ['single', 'reactive']:
+        # Assign reactive capacitance to either UP or DOWN branch
+        if np.random.rand() > 0.5:
+            C_up = np.random.uniform(1.0, 220.0)
+            C_dn = 0.0
+        else:
+            C_up = 0.0
+            C_dn = np.random.uniform(1.0, 220.0)
+    else:  # Fallback si 'dual' est explicitement forcé
+        C_up = np.random.uniform(1.0, 220.0)
         C_dn = np.random.uniform(1.0, 220.0)
         
-    v_in_peak = np.random.uniform(V_IN_MIN, V_IN_MAX)   
-    freq      = np.random.uniform(50.0, 5000.0)         
+    v_in_peak = np.random.uniform(cfg.get('v_in_min', 1.0), cfg.get('v_in_max', 7.0))
     
-    # Conversions d'unités conformes à l'API de rubber_zener_core
+    # Log-uniform frequency sampling across guitar/bass audio register [40, 2500] Hz
+    freq_min = cfg.get('freq_min', 40.0)
+    freq_max = cfg.get('freq_max', 2500.0)
+    freq     = 10 ** np.random.uniform(np.log10(freq_min), np.log10(freq_max))
+    
+    # Unit conversions conforming to rubber_zener_core API
     r_k_up_ohm = R_k_up * 1e3
     r_k_dn_ohm = R_k_dn * 1e3
     c_up_farad = C_up * 1e-9
     c_dn_farad = C_dn * 1e-9
     
+    fs_internal = cfg.get('fs_internal', 48000)
+    regime      = cfg.get('regime', 'steady_state')
+    n_eval      = cfg.get('n_periods_eval', 3)
+    period_s    = 1.0 / freq
+    
+    # 3. Temporal scheduling based on evaluated regime
+    if regime == 'attack':
+        # Regime 1: Attack Transient from rest (t = 0)
+        t_settle_s      = 0.0
+        sim_time        = n_eval * period_s
+        num_periods_sim = n_eval + 0.2  # Safety margin for SPICE interpolation
+    else:
+        # Regime 2: Deep Steady State with guaranteed sag absorption
+        n_settle        = cfg.get('n_periods_settle', 10)
+        t_min_settle_s  = cfg.get('t_min_settle_ms', 150.0) / 1000.0
+        t_settle_s      = max(n_settle * period_s, t_min_settle_s)
+        sim_time        = t_settle_s + (n_eval * period_s)
+        num_periods_sim = (sim_time / period_s) + 0.5
+    
     try:
-        # 1. Simulation de référence PySpice
-        # La marge (+ 2.0 / FS_INTERNAL) garantit que la grille temporelle SPICE couvre t_ode jusqu'au bout
-        num_periods_sim = (SIM_TIME + 2.0 / FS_INTERNAL) * freq
+        # A. Reference PySpice transient simulation
         t_sp, _, v_sp = simulate_spice_transient(
             v_in_peak=v_in_peak, freq_hz=freq, num_periods=num_periods_sim,
             alpha_up=alpha_up, r_k_up=r_k_up_ohm, r_p_up=R_p_up, c_up=c_up_farad, pos_up=pos_up,
             alpha_dn=alpha_dn, r_k_dn=r_k_dn_ohm, r_p_dn=R_p_dn, c_dn=c_dn_farad, pos_dn=pos_dn
         )
 
-        # 2. Simulation du jumeau numérique ODE
-        n_samples = int(SIM_TIME * FS_INTERNAL)
-        t_ode = np.linspace(0.0, SIM_TIME, n_samples, endpoint=False)
+        # B. Numerical ODE twin simulation
+        n_samples = max(int(sim_time * fs_internal), 10)
+        t_ode = np.linspace(0.0, sim_time, n_samples, endpoint=False)
         Vin_ode = v_in_peak * np.sin(2.0 * np.pi * freq * t_ode)
         
         v_ode = simulate_ode_transient(
-            Vin_ode, FS_INTERNAL,
+            Vin_ode, fs_internal,
             alpha_up=alpha_up, r_k_up=r_k_up_ohm, r_p_up=R_p_up, c_up=c_up_farad, pos_up=pos_up,
             alpha_dn=alpha_dn, r_k_dn=r_k_dn_ohm, r_p_dn=R_p_dn, c_dn=c_dn_farad, pos_dn=pos_dn,
-            ovs=OVS_FACTOR,
-            use_adaa=USE_ADAA,
-            exact_cross_discharge=EXACT_CROSS_DISCHARGE,
-            line_search=LINE_SEARCH
+            ovs=cfg.get('ovs', 1),
+            use_adaa=cfg.get('use_adaa', False),
+            exact_cross_discharge=cfg.get('exact_cross_discharge', False),
+            line_search=cfg.get('line_search', False)
         )
         
-        # 3. Ré-échantillonnage linéaire de SPICE sur la grille de calcul fixe
+        # C. Interpolate onto discrete solver grid and isolate evaluation window
         v_sp_interp = np.interp(t_ode, t_sp, v_sp)
+        if regime == 'attack':
+            eval_mask = np.ones(len(t_ode), dtype=bool)
+        else:
+            eval_mask = (t_ode >= t_settle_s)
         
-        # 4. Rogne du transitoire initial pour évaluer le régime permanent pur
-        crop_time_s = max(0.001, STEADY_STATE_START_MS / 1000.0) 
-        crop_idx = int(crop_time_s * FS_INTERNAL) 
-        err = compute_nrmse(v_sp_interp[crop_idx:], v_ode[crop_idx:])
+        err = compute_nrmse(v_sp_interp[eval_mask], v_ode[eval_mask])
         
-        result_str = (f"{alpha_up:.4f}\t{R_k_up:.4f}\t{R_p_up:.1f}\t{C_up:.1f}\t{pos_up}\t"
-                      f"{alpha_dn:.4f}\t{R_k_dn:.4f}\t{R_p_dn:.1f}\t{C_dn:.1f}\t{pos_dn}\t"
-                      f"{v_in_peak:.2f}\t{freq:.1f}\t{err:.6f}\n")
-                      
-        return (test_id, err, result_str, freq, v_in_peak, None)
+        line_str = (f"{alpha_up:.4f}\t{R_k_up:.4f}\t{R_p_up:.1f}\t{C_up:.1f}\t{pos_up}\t"
+                    f"{alpha_dn:.4f}\t{R_k_dn:.4f}\t{R_p_dn:.1f}\t{C_dn:.1f}\t{pos_dn}\t"
+                    f"{v_in_peak:.2f}\t{freq:.1f}\t{err:.6f}\n")
+        return (test_id, err, line_str, freq, v_in_peak, None)
         
     except Exception as e:
         return (test_id, None, None, freq, v_in_peak, str(e))
 
-# =============================================================================
-# EXÉCUTION DU BANC MULTIPROCESSUS
-# =============================================================================
-def run_monte_carlo():
-    mode_str = "MEMORYLESS (C=0)" if TEST_MEMORYLESS else "DYNAMIC (C variable)"
-    mode_cross = "EXACT 8D (Cross-Discharge)" if EXACT_CROSS_DISCHARGE else "DECOUPLED 4D (Linear RC)"
-    mode_dsp = f"ADAA + OVS {OVS_FACTOR}x" if USE_ADAA else f"Standard OVS {OVS_FACTOR}x"
-
-    print("=" * 80)
-    print(" RUBBER ZENER - MULTIPROCESSING MONTE CARLO VALIDATION")
-    print(f" Circuit Mode:    {mode_str}")
-    print(f" Solver Topology: {mode_cross} | {mode_dsp}")
-    print(f" Line Search:     {'ENABLED' if LINE_SEARCH else 'DISABLED'}")
-    print(f" Tests:           {N_TESTS} | Workers: {NUM_WORKERS}")
-    print("=" * 80)
-
-    with open(OUTPUT_FILE, 'w') as f:
-        f.write("AlphaU\tRkU(kOhm)\tRpU(Ohm)\tCu(nF)\tPosU\tAlphaD\tRkD(kOhm)\tRpD(Ohm)\tCd(nF)\tPosD\tVinPeak(V)\tFreq(Hz)\tNRMSE(%)\n")
-
-    nrmse_results = []
-    completed = 0
+def run_monte_carlo(cfg, output_file="monte_carlo_results.txt", num_workers=4, verbose=True):
+    """
+    Executes a complete Monte Carlo validation run for a specific configuration.
+    """
+    n_tests      = cfg.get('n_tests', 1000)
+    regime       = cfg.get('regime', 'steady_state')
+    n_settle     = cfg.get('n_periods_settle', 10)
+    n_eval       = cfg.get('n_periods_eval', 3)
+    t_min_settle = cfg.get('t_min_settle_ms', 150.0)
     
-    with concurrent.futures.ProcessPoolExecutor(max_workers=NUM_WORKERS) as executor:
-        futures = {executor.submit(simulate_worker, i): i for i in range(N_TESTS)}
-        
-        for future in concurrent.futures.as_completed(futures):
-            test_id, err, result_str, freq, v_in_peak, exception = future.result()
-            completed += 1
-            
-            if exception:
-                sys.stdout.write(f"\r[!] Simulation échouée à l'itération {test_id}: {exception[:30]}...".ljust(80))
-                sys.stdout.flush()
-                continue
-                
-            nrmse_results.append(err)
-            
-            with open(OUTPUT_FILE, 'a') as f:
-                f.write(result_str)
-                
-            sys.stdout.write(f"\r[Iter {completed}/{N_TESTS}] Freq: {freq:4.0f}Hz | Vin: {v_in_peak:4.1f}V | NRMSE: {err:6.3f}%   ")
-            sys.stdout.flush()
-
-    if len(nrmse_results) > 0:
-        mean_err = np.mean(nrmse_results)
-        ste = np.std(nrmse_results) / np.sqrt(len(nrmse_results))
-        max_err = np.max(nrmse_results)
-        
-        print("\n\n" + "=" * 80)
-        print(" STATISTIQUES FINALES :")
-        print(f" NRMSE Moyen :           {mean_err:.4f} %")
-        print(f" Erreur Standard (STE) : {ste:.6f} %")
-        print(f" NRMSE Maximum :         {max_err:.4f} %")
-        print(f" Données sauvegardées dans '{OUTPUT_FILE}'")
+    if verbose:
+        reg_title = "ATTACK TRANSIENT (3 Cycles from t=0)" if regime == 'attack' else f"STEADY-STATE (Settling: max({n_settle} cycles, {t_min_settle:.1f} ms))"
+        print("=" * 80)
+        print(f" MONTE CARLO SWEEP: {cfg.get('name', 'Custom')}")
+        print(f"  - Regime:             {reg_title}")
+        print(f"  - Capacitive Regime:  {cfg.get('c_mode', 'single')}")
+        print(f"  - Solver Engine:      OVS {cfg.get('ovs', 1)}x | ADAA: {cfg.get('use_adaa', False)}")
+        print(f"  - Freq Range (Log):   [{cfg.get('freq_min', 40.0):.0f} Hz - {cfg.get('freq_max', 2500.0):.0f} Hz]")
+        print(f"  - Sample Population:  {n_tests} runs | CPU Workers: {num_workers}")
         print("=" * 80)
 
+    with open(output_file, 'w', encoding='utf-8') as f:
+        f.write("AlphaU\tRkU(kOhm)\tRpU(Ohm)\tCu(nF)\tPosU\tAlphaD\tRkD(kOhm)\tRpD(Ohm)\tCd(nF)\tPosD\tVinPeak(V)\tFreq(Hz)\tNRMSE(%)\n")
+
+    nrmse_list = []
+    completed = 0
+    t0 = time.time()
+    
+    tasks = [(i, cfg) for i in range(n_tests)]
+    
+    with concurrent.futures.ProcessPoolExecutor(max_workers=num_workers) as executor:
+        futures = {executor.submit(_simulate_worker, task): task[0] for task in tasks}
+        
+        for future in concurrent.futures.as_completed(futures):
+            test_id, err, line_str, freq, v_in_peak, exception = future.result()
+            completed += 1
+            
+            if exception is not None:
+                if verbose:
+                    sys.stdout.write(f"\r[!] Simulation failed at iter {test_id}: {exception[:30]}...".ljust(80))
+                    sys.stdout.flush()
+                continue
+                
+            nrmse_list.append(err)
+            with open(output_file, 'a', encoding='utf-8') as f:
+                f.write(line_str)
+                
+            if verbose:
+                sys.stdout.write(f"\r[{completed}/{n_tests}] Freq: {freq:4.0f}Hz | Vin: {v_in_peak:4.1f}V | NRMSE: {err:6.3f}%   ")
+                sys.stdout.flush()
+
+    duration = time.time() - t0
+    
+    if len(nrmse_list) == 0:
+        return {'success': False, 'mean': np.nan, 'ste': np.nan, 'max': np.nan, 'duration_s': duration}
+        
+    stats = {
+        'success': True,
+        'name': cfg.get('name', 'Custom'),
+        'regime': regime,
+        'c_mode': cfg.get('c_mode', 'single'),
+        'ovs': cfg.get('ovs', 1),
+        'adaa': cfg.get('use_adaa', False),
+        'n_tests': len(nrmse_list),
+        'n_periods_eval': n_eval,
+        'mean': float(np.mean(nrmse_list)),
+        'ste': float(np.std(nrmse_list) / np.sqrt(len(nrmse_list))),
+        'max': float(np.max(nrmse_list)),
+        'duration_s': duration,
+        'output_file': output_file
+    }
+    
+    if verbose:
+        print("\n\n" + "-" * 70)
+        print(f" RESULTS: Mean NRMSE = {stats['mean']:.4f}% ± {stats['ste']:.4f}% | Max = {stats['max']:.4f}%")
+        print(f" Execution Time: {duration:.1f} s | Saved to: {output_file}")
+        print("-" * 70 + "\n")
+        
+    return stats
+
 if __name__ == "__main__":
-    run_monte_carlo()
+    test_cfg = {
+        'name': 'SelfTest_Attack_Reactive_OVS2x',
+        'regime': 'attack',
+        'n_tests': 20,
+        'c_mode': 'single',
+        'ovs': 2,
+        'use_adaa': False,
+        'n_periods_eval': 3,
+        'freq_min': 40.0,
+        'freq_max': 2500.0,
+        'fs_internal': 48000
+    }
+    run_monte_carlo(test_cfg, output_file="selftest_mc_results.txt", num_workers=4)
